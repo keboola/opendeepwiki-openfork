@@ -45,6 +45,7 @@ public interface IContext : IDisposable
     DbSet<TranslationTask> TranslationTasks { get; set; }
     DbSet<IncrementalUpdateTask> IncrementalUpdateTasks { get; set; }
     DbSet<GitHubAppInstallation> GitHubAppInstallations { get; set; }
+    DbSet<ApiKey> ApiKeys { get; set; }
 
     Task<int> SaveChangesAsync(CancellationToken cancellationToken = default);
 }
@@ -93,6 +94,7 @@ public abstract class MasterDbContext : DbContext, IContext
     public DbSet<TranslationTask> TranslationTasks { get; set; } = null!;
     public DbSet<IncrementalUpdateTask> IncrementalUpdateTasks { get; set; } = null!;
     public DbSet<GitHubAppInstallation> GitHubAppInstallations { get; set; } = null!;
+    public DbSet<ApiKey> ApiKeys { get; set; } = null!;
 
     protected override void OnModelCreating(ModelBuilder modelBuilder)
     {
@@ -291,5 +293,12 @@ public abstract class MasterDbContext : DbContext, IContext
             .WithMany()
             .HasForeignKey(g => g.DepartmentId)
             .OnDelete(DeleteBehavior.SetNull);
+
+        // ApiKey indexes
+        modelBuilder.Entity<ApiKey>(entity =>
+        {
+            entity.HasIndex(e => e.KeyPrefix).IsUnique();
+            entity.HasIndex(e => e.UserId);
+        });
     }
 }

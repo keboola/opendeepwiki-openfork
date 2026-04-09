@@ -34,7 +34,9 @@ public class McpRepositoryTools
                 owner = r.Owner,
                 name = r.Name,
                 status = r.Status,
-                department = r.Department
+                department = r.Department,
+                description = r.Description,
+                primaryLanguage = r.PrimaryLanguage
             })
         });
     }
@@ -223,14 +225,18 @@ public class McpRepositoryTools
             return JsonSerializer.Serialize(new { error = true, message = $"No documentation in language '{language}'" });
 
         // Search across all doc files for this branch/language
+        // Use EF.Functions.Like for SQLite-compatible case-insensitive search
+        var escapedQuery = query.Replace("\\", "\\\\").Replace("%", "\\%").Replace("_", "\\_");
+        var pattern = $"%{escapedQuery}%";
+
         var matchingDocs = await context.DocCatalogs
             .Where(c => c.BranchLanguageId == branchLanguage.Id &&
                         !c.IsDeleted && !string.IsNullOrEmpty(c.DocFileId))
             .Join(context.DocFiles.Where(d => !d.IsDeleted),
                   c => c.DocFileId, d => d.Id,
                   (c, d) => new { Catalog = c, DocFile = d })
-            .Where(x => x.DocFile.Content.Contains(query, StringComparison.OrdinalIgnoreCase)
-                     || x.Catalog.Title.Contains(query, StringComparison.OrdinalIgnoreCase))
+            .Where(x => EF.Functions.Like(x.DocFile.Content, pattern)
+                     || EF.Functions.Like(x.Catalog.Title, pattern))
             .Select(x => new
             {
                 x.Catalog.Title,
@@ -271,6 +277,110 @@ public class McpRepositoryTools
             repository = $"{owner}/{name}",
             query,
             matchCount = matchingDocs.Count,
+            results
+        });
+    }
+
+    [McpServerTool, Description("Search across ALL repositories you have access to. Returns matching documents with snippets and relevance scores. Use this to discover which repository contains information about a topic.")]
+    public static async Task<string> SearchAllRepositories(
+        IHttpContextAccessor httpContextAccessor,
+        IMcpUserResolver userResolver,
+        IContext context,
+        [Description("Search query (case-insensitive text search)")] string query,
+        [Description("Maximum results to return (default: 10, max: 50)")] int limit = 10,
+        [Description("Language code (default: en)")] string language = "en")
+    {
+        var user = await ResolveUserOrThrow(httpContextAccessor, userResolver);
+
+        if (string.IsNullOrWhiteSpace(query))
+            return JsonSerializer.Serialize(new { error = true, message = "Search query is required" });
+
+        if (limit < 1) limit = 1;
+        if (limit > 50) limit = 50;
+
+        // Get accessible repos for this user
+        var accessibleRepos = await userResolver.GetAccessibleRepositoriesAsync(user.UserId);
+        if (accessibleRepos.Count == 0)
+            return JsonSerializer.Serialize(new { query, matchCount = 0, results = Array.Empty<object>(), message = "No accessible repositories" });
+
+        // Resolve to repository IDs
+        var accessibleKeys = accessibleRepos.Select(r => $"{r.Owner}/{r.Name}").ToHashSet();
+        var repoIds = await context.Repositories
+            .Where(r => !r.IsDeleted)
+            .Select(r => new { r.Id, r.OrgName, r.RepoName })
+            .ToListAsync();
+
+        var matchingRepoIds = repoIds
+            .Where(r => accessibleKeys.Contains($"{r.OrgName}/{r.RepoName}"))
+            .Select(r => r.Id)
+            .ToHashSet();
+
+        if (matchingRepoIds.Count == 0)
+            return JsonSerializer.Serialize(new { query, matchCount = 0, results = Array.Empty<object>() });
+
+        // Build LIKE pattern with escaped wildcards
+        var escapedQuery = query.Replace("\\", "\\\\").Replace("%", "\\%").Replace("_", "\\_");
+        var pattern = $"%{escapedQuery}%";
+
+        // Single JOIN query across the entity chain, filtered to accessible repos
+        // Fetch more than limit to allow for relevance sorting in memory
+        var fetchLimit = limit * 3;
+        var rawResults = await (
+            from repo in context.Repositories.Where(r => matchingRepoIds.Contains(r.Id) && !r.IsDeleted)
+            join branch in context.RepositoryBranches.Where(b => !b.IsDeleted) on repo.Id equals branch.RepositoryId
+            join bl in context.BranchLanguages.Where(l => l.LanguageCode == language && !l.IsDeleted) on branch.Id equals bl.RepositoryBranchId
+            join cat in context.DocCatalogs.Where(c => !c.IsDeleted && !string.IsNullOrEmpty(c.DocFileId)) on bl.Id equals cat.BranchLanguageId
+            join doc in context.DocFiles.Where(d => !d.IsDeleted) on cat.DocFileId equals doc.Id
+            where EF.Functions.Like(doc.Content, pattern) || EF.Functions.Like(cat.Title, pattern)
+            select new
+            {
+                repo.OrgName,
+                repo.RepoName,
+                cat.Title,
+                cat.Path,
+                doc.Content
+            }
+        ).Take(fetchLimit).ToListAsync();
+
+        // Score and sort results (title match check done in C# to avoid SQLite bool-in-SELECT issues)
+        var results = rawResults
+            .Select(doc =>
+            {
+                var titleMatch = doc.Title != null && doc.Title.Contains(query, StringComparison.OrdinalIgnoreCase);
+
+                // Extract snippet around first match
+                var lines = doc.Content.Split('\n');
+                var matchLine = -1;
+                for (var i = 0; i < lines.Length; i++)
+                {
+                    if (lines[i].Contains(query, StringComparison.OrdinalIgnoreCase))
+                    {
+                        matchLine = i + 1;
+                        break;
+                    }
+                }
+
+                var snippetStart = Math.Max(0, (matchLine > 0 ? matchLine - 1 : 0) - 2);
+                var snippet = string.Join("\n", lines.Skip(snippetStart).Take(5));
+
+                return new
+                {
+                    owner = doc.OrgName,
+                    name = doc.RepoName,
+                    title = doc.Title,
+                    path = doc.Path,
+                    snippet = snippet.Length > 500 ? snippet[..500] + "..." : snippet,
+                    relevanceScore = titleMatch ? 2.0 : 1.0
+                };
+            })
+            .OrderByDescending(r => r.relevanceScore)
+            .Take(limit)
+            .ToList();
+
+        return JsonSerializer.Serialize(new
+        {
+            query,
+            matchCount = results.Count,
             results
         });
     }

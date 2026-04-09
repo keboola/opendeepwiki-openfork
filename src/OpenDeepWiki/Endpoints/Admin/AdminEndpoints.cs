@@ -21,6 +21,7 @@ public static class AdminEndpoints
         adminGroup.MapAdminSettingsEndpoints();
         adminGroup.MapAdminChatAssistantEndpoints();
         adminGroup.MapAdminGitHubImportEndpoints();
+        adminGroup.MapAdminApiKeyEndpoints();
 
         return app;
     }

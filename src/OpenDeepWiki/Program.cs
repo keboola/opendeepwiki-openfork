@@ -116,17 +116,26 @@ try
         authBuilder.AddMcpGoogleAuth(builder.Configuration);
     }
 
+    // API Key auth scheme (always registered for headless/M2M clients)
+    authBuilder.AddMcpApiKeyAuth();
+
     builder.Services.AddAuthorization(options =>
     {
         options.AddPolicy("AdminOnly", policy => policy.RequireRole("Admin"));
+
+        // Always register McpAccess policy (API key auth works without Google OAuth)
+        var schemes = new List<string>
+        {
+            JwtBearerDefaults.AuthenticationScheme,
+            McpAuthConfiguration.McpApiKeyScheme
+        };
         if (hasMcpAuth)
         {
-            options.AddPolicy(McpAuthConfiguration.McpPolicyName, policy =>
-                policy.AddAuthenticationSchemes(
-                        JwtBearerDefaults.AuthenticationScheme,
-                        McpAuthConfiguration.McpGoogleScheme)
-                    .RequireAuthenticatedUser());
+            schemes.Add(McpAuthConfiguration.McpGoogleScheme);
         }
+        options.AddPolicy(McpAuthConfiguration.McpPolicyName, policy =>
+            policy.AddAuthenticationSchemes(schemes.ToArray())
+                .RequireAuthenticatedUser());
     });
 
     // Register authentication services
@@ -318,6 +327,7 @@ try
     builder.Services.AddScoped<IAdminToolsService, AdminToolsService>();
     builder.Services.AddScoped<IAdminSettingsService, AdminSettingsService>();
     builder.Services.AddScoped<IAdminChatAssistantService, AdminChatAssistantService>();
+    builder.Services.AddScoped<IAdminApiKeyService, AdminApiKeyService>();
     builder.Services.AddScoped<IOrganizationService, OrganizationService>();
 
     // Register dynamic configuration manager
@@ -380,14 +390,18 @@ try
     // Requirements: 13.5, 13.6, 14.2, 14.7, 17.1, 17.2, 17.4 - Embed script validation and chat
     builder.Services.AddScoped<IEmbedService, EmbedService>();
 
-    // MCP server registration (requires GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET)
+    // MCP server registration (OAuth requires GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET; API key auth is always available)
     var mcpEnabled = !string.IsNullOrEmpty(builder.Configuration["GOOGLE_CLIENT_ID"])
                      && !string.IsNullOrEmpty(builder.Configuration["GOOGLE_CLIENT_SECRET"]);
-    if (mcpEnabled)
+    var mcpApiKeyEnabled = true; // API key auth is always available
+    if (mcpEnabled || mcpApiKeyEnabled)
     {
         builder.Services.AddScoped<IMcpUserResolver, McpUserResolver>();
-        builder.Services.AddSingleton<McpOAuthServer>();
-        builder.Services.AddHostedService<McpOAuthCleanupService>();
+        if (mcpEnabled)
+        {
+            builder.Services.AddSingleton<McpOAuthServer>();
+            builder.Services.AddHostedService<McpOAuthCleanupService>();
+        }
         builder.Services.AddMcpServer()
             .WithHttpTransport()
             .WithTools<McpRepositoryTools>();
@@ -426,17 +440,21 @@ try
     app.UseAuthentication();
     app.UseAuthorization();
 
-    // MCP server endpoints (only when fully configured with OAuth)
-    if (mcpEnabled)
+    // MCP server endpoints (OAuth endpoints only when fully configured; MCP transport always available with API key auth)
+    if (mcpEnabled || mcpApiKeyEnabled)
     {
-        app.MapMcpOAuthEndpoints();
+        if (mcpEnabled)
+        {
+            app.MapMcpOAuthEndpoints();
+            app.MapProtectedResourceMetadata();
+        }
         app.UseSseKeepAlive("/api/mcp");
-        app.MapProtectedResourceMetadata();
         app.MapMcp("/api/mcp").RequireAuthorization(McpAuthConfiguration.McpPolicyName);
     }
 
     app.MapMiniApis();
     app.MapAuthEndpoints();
+    app.MapApiKeyEndpoints();
     app.MapOAuthEndpoints();
     app.MapAdminEndpoints();
     app.MapOrganizationEndpoints();

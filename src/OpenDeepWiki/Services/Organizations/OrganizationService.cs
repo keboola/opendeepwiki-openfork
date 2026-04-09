@@ -81,6 +81,7 @@ public class OrganizationService : IOrganizationService
                 DepartmentId = a.DepartmentId,
                 DepartmentName = depts[a.DepartmentId].Name,
                 CreatedAt = repos[a.RepositoryId].CreatedAt,
+                Description = repos[a.RepositoryId].Description,
                 PrimaryLanguage = repos[a.RepositoryId].PrimaryLanguage,
                 IsRestricted = a.IsDeleted,
                 IsPublic = repos[a.RepositoryId].IsPublic
